@@ -1,0 +1,100 @@
+name: Verify TealTiger MCP over stdio
+
+# Fork-only run of PR #618's MCP job, checking out the submitted commit.
+on:
+  push:
+    branches: [ci/verify-mcp-538]
+
+permissions:
+  contents: read
+
+jobs:
+  mcp:
+    name: Python (tealtiger-mcp)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7965ccb8d956a9a274ab0ac3c9e5b1c063a70bbf
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install lint tools
+        run: pip install --require-hashes -r .github/ci-requirements.txt
+
+      # Blocking again. The exemption was added for two unused typing imports
+      # (F401) in secret_detection.py, pending #547 / #549. Neither landed, so a
+      # `|| true` that nobody could fail sat here for weeks guarding a
+      # ten-second fix. The imports are now removed and `ruff check .` is clean,
+      # so the gate is restored rather than left permanently vacuous.
+      - name: Ruff lint (tealtiger-mcp)
+        working-directory: packages/tealtiger-mcp
+        run: ruff check .
+
+      - name: Install package + test deps
+        run: pip install -e "packages/tealtiger-mcp[dev]"
+
+      - name: Pytest (tealtiger-mcp)
+        working-directory: packages/tealtiger-mcp
+        run: python -m pytest tests/ -q
+
+      # Exercise the installed entry point. The unit tests call FastMCP in process.
+      - name: Check the tealtiger-mcp stdio handshake
+        uses: lxingy3/mcp-statecheck@663688cfa57753d9f36c2224928b81e3394f2aa9 # v0.2.0
+        with:
+          arguments: >-
+            ["check", "--timeout", "20", "--output", "${{ runner.temp }}/tealtiger-mcp.json",
+             "--stdio", "--", "tealtiger-mcp"]
+
+      - name: Verify the tools advertised over stdio
+        working-directory: packages/tealtiger-mcp
+        run: python tests/tool_contract.py "$RUNNER_TEMP/tealtiger-mcp.json"
+
+      - name: Check a missing tool, a duplicate and a split response
+        working-directory: packages/tealtiger-mcp
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          from copy import deepcopy
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          report = json.loads((root / "tealtiger-mcp.json").read_bytes())
+          print("Testing commit", subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
+          for case, status, message in (
+              ("missing", 1, "missing ['policy_status']"),
+              ("duplicate", 1, "unexpected ['policy_status']"),
+              ("second page", 0, "Verified all 14"),
+          ):
+              sample = deepcopy(report)
+              events = sample["normalized_events"]
+              tools = events[-1]["payload"]["tools"]
+              one = next(t for t in tools if t["name"] == "policy_status")
+              if case == "missing":
+                  tools.remove(one)
+              elif case == "duplicate":
+                  tools.append(one)
+              else:
+                  second = deepcopy(events[-1])
+                  second["target_action_id"] = "tools-list-page-2"
+                  second["payload"]["tools"] = tools[7:]
+                  del tools[7:]
+                  events.append(second)
+              path = root / "control.json"
+              path.write_text(json.dumps(sample))
+              run = subprocess.run([sys.executable, "tests/tool_contract.py", path],
+                                   capture_output=True, text=True, timeout=10)
+              output = (run.stdout + run.stderr).strip()
+              print(case, run.returncode, output)
+              if run.returncode != status or message not in output:
+                  raise SystemExit("Unexpected result for " + case)
+          PY
